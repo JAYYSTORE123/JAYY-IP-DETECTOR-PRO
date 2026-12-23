@@ -1,18 +1,32 @@
 const express = require("express");
 const cors = require("cors");
 const net = require("net");
-const dns = require("dns").promises;
 const rateLimit = require("express-rate-limit");
 
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10kb" }));
 
-app.use("/api/", rateLimit({
+const limiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20
-}));
+});
+
+app.use("/api", limiter);
+
+function authenticate(req, res, next) {
+  const key = req.headers["x-api-key"];
+
+  if (!process.env.API_KEY ||
+      key !== process.env.API_KEY) {
+    return res.status(401).json({
+      error: "Unauthorized"
+    });
+  }
+
+  next();
+}
 
 app.get("/", (req, res) => {
   res.json({
@@ -26,18 +40,10 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "OK" });
 });
 
-// Pemeriksaan satu port TCP
-app.post("/api/check-port", async (req, res) => {
+app.post("/api/check-port", authenticate, (req, res) => {
   const { ip, port } = req.body;
 
-  if (typeof ip !== "string" ||
-      !/^[0-9a-fA-F:.]+$/.test(ip)) {
-    return res.status(400).json({
-      error: "Format IP tidak valid"
-    });
-  }
-
-  if (!net.isIP(ip)) {
+  if (typeof ip !== "string" || !net.isIP(ip)) {
     return res.status(400).json({
       error: "IPv4 atau IPv6 tidak valid"
     });
@@ -47,6 +53,17 @@ app.post("/api/check-port", async (req, res) => {
       port < 1 || port > 65535) {
     return res.status(400).json({
       error: "Port tidak valid"
+    });
+  }
+
+  const allowed = (process.env.ALLOWED_TARGETS || "")
+    .split(",")
+    .map(x => x.trim())
+    .filter(Boolean);
+
+  if (!allowed.includes(ip)) {
+    return res.status(403).json({
+      error: "IP belum terdaftar sebagai target yang diizinkan"
     });
   }
 
@@ -74,37 +91,13 @@ app.post("/api/check-port", async (req, res) => {
     finish("FILTERED_OR_TIMEOUT")
   );
 
-  socket.once("error", (err) => {
+  socket.once("error", err => {
     finish(err.code === "ECONNREFUSED"
       ? "CLOSED"
       : "FILTERED_OR_UNREACHABLE");
   });
 
   socket.connect(port, ip);
-});
-
-// Pemeriksaan DNS hostname
-app.post("/api/dns", async (req, res) => {
-  const { hostname } = req.body;
-
-  if (typeof hostname !== "string" ||
-      !/^[a-zA-Z0-9.-]+$/.test(hostname)) {
-    return res.status(400).json({
-      error: "Hostname tidak valid"
-    });
-  }
-
-  try {
-    const records = await dns.lookup(hostname, {
-      all: true
-    });
-
-    res.json({ hostname, records });
-  } catch {
-    res.status(404).json({
-      error: "DNS tidak ditemukan"
-    });
-  }
 });
 
 const PORT = process.env.PORT || 3000;
