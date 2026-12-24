@@ -1,107 +1,161 @@
 const express = require("express");
 const cors = require("cors");
 const net = require("net");
+const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
 
 const app = express();
+const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: "10kb" }));
+app.use(express.json());
 
-const limiter = rateLimit({
+app.use("/api", rateLimit({
   windowMs: 60 * 1000,
-  max: 20
-});
+  max: 20,
+  message: { error: "Terlalu banyak permintaan. Coba lagi nanti." }
+}));
 
-app.use("/api", limiter);
+// Daftar port umum yang diperiksa
+const COMMON_PORTS = [
+  21, 22, 25, 53, 80, 110, 143,
+  443, 465, 587, 993, 995,
+  3306, 8080, 8443
+];
 
-function authenticate(req, res, next) {
-  const key = req.headers["x-api-key"];
+// Target yang diizinkan dari SnapDeploy
+const ALLOWED_TARGETS = (
+  process.env.ALLOWED_TARGETS || ""
+).split(",").map(x => x.trim()).filter(Boolean);
 
-  if (!process.env.API_KEY ||
-      key !== process.env.API_KEY) {
+const API_KEY = process.env.API_KEY || "";
+const jobs = new Map();
+
+function authorized(req, res, next) {
+  if (!API_KEY || req.headers["x-api-key"] !== API_KEY) {
     return res.status(401).json({
-      error: "Unauthorized"
+      error: "API key tidak valid."
     });
   }
-
   next();
 }
 
-app.get("/", (req, res) => {
-  res.json({
-    app: "JAYY IP DETECTOR PRO",
-    status: "ONLINE",
-    version: "1.0.0"
-  });
-});
+function checkPort(ip, port) {
+  return new Promise(resolve => {
+    const socket = new net.Socket();
+    let finished = false;
 
+    function done(status) {
+      if (finished) return;
+      finished = true;
+      socket.destroy();
+      resolve({ port, status });
+    }
+
+    socket.setTimeout(1500);
+
+    socket.connect(port, ip, () => done("OPEN"));
+
+    socket.on("timeout", () => done("FILTERED"));
+
+    socket.on("error", err => {
+      if (err.code === "ECONNREFUSED") {
+        done("CLOSED");
+      } else {
+        done("FILTERED");
+      }
+    });
+  });
+}
+
+async function scanPorts(ip) {
+  const results = [];
+  let index = 0;
+
+  async function worker() {
+    while (index < COMMON_PORTS.length) {
+      const port = COMMON_PORTS[index++];
+      const result = await checkPort(ip, port);
+      results.push(result);
+    }
+  }
+
+  await Promise.all([
+    worker(),
+    worker(),
+    worker(),
+    worker()
+  ]);
+
+  return results.sort((a, b) => a.port - b.port);
+}
+
+// Pemeriksaan server
 app.get("/api/health", (req, res) => {
   res.json({ status: "OK" });
 });
 
-app.post("/api/check-port", authenticate, (req, res) => {
-  const { ip, port } = req.body;
+// Memulai pemeriksaan port umum
+app.post("/api/scan-ports", authorized, async (req, res) => {
+  const ip = String(req.body.ip || "").trim();
 
-  if (typeof ip !== "string" || !net.isIP(ip)) {
+  if (!net.isIP(ip)) {
     return res.status(400).json({
-      error: "IPv4 atau IPv6 tidak valid"
+      error: "Format IP tidak valid."
     });
   }
 
-  if (!Number.isInteger(port) ||
-      port < 1 || port > 65535) {
-    return res.status(400).json({
-      error: "Port tidak valid"
-    });
-  }
-
-  const allowed = (process.env.ALLOWED_TARGETS || "")
-    .split(",")
-    .map(x => x.trim())
-    .filter(Boolean);
-
-  if (!allowed.includes(ip)) {
+  if (!ALLOWED_TARGETS.includes(ip)) {
     return res.status(403).json({
-      error: "IP belum terdaftar sebagai target yang diizinkan"
+      error: "IP belum terdaftar sebagai target yang diizinkan."
     });
   }
 
-  const socket = new net.Socket();
-  let finished = false;
+  const id = crypto.randomUUID();
 
-  const finish = (status) => {
-    if (finished) return;
-    finished = true;
-    socket.destroy();
-
-    res.json({
-      ip,
-      version: net.isIP(ip) === 4 ? "IPv4" : "IPv6",
-      port,
-      status
-    });
-  };
-
-  socket.setTimeout(5000);
-
-  socket.once("connect", () => finish("OPEN"));
-
-  socket.once("timeout", () =>
-    finish("FILTERED_OR_TIMEOUT")
-  );
-
-  socket.once("error", err => {
-    finish(err.code === "ECONNREFUSED"
-      ? "CLOSED"
-      : "FILTERED_OR_UNREACHABLE");
+  jobs.set(id, {
+    status: "RUNNING",
+    ip,
+    results: []
   });
 
-  socket.connect(port, ip);
+  res.json({ scanId: id, status: "RUNNING" });
+
+  try {
+    const results = await scanPorts(ip);
+
+    jobs.set(id, {
+      status: "COMPLETED",
+      ip,
+      results
+    });
+  } catch (error) {
+    jobs.set(id, {
+      status: "ERROR",
+      ip,
+      results: []
+    });
+  }
 });
 
-const PORT = process.env.PORT || 3000;
+// Mengambil hasil pemeriksaan
+app.get("/api/scan-status/:id", authorized, (req, res) => {
+  const job = jobs.get(req.params.id);
+
+  if (!job) {
+    return res.status(404).json({
+      error: "Data pemeriksaan tidak ditemukan."
+    });
+  }
+
+  res.json(job);
+});
+
+// Membersihkan hasil lama
+setInterval(() => {
+  jobs.clear();
+}, 30 * 60 * 1000);
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log("JAYY IP DETECTOR PRO ONLINE");
+  console.log("JAYY IP DETECTOR PRO aktif di port " + PORT);
 });
